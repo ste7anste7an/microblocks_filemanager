@@ -1,0 +1,609 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>MicroBlocks File Tool (Web Serial)</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 24px; }
+    .row { display:flex; gap:12px; align-items:center; flex-wrap: wrap; }
+    #dropZone {
+      border: 2px dashed #888; border-radius: 12px;
+      padding: 20px; margin: 16px 0;
+      text-align: center; color:#444;
+    }
+    #dropZone.dragover { border-color:#000; color:#000; background:#f5f5f5; }
+    #log { white-space: pre-wrap; background:#111; color:#eee; padding:12px; border-radius: 8px; height: 180px; overflow:auto; }
+    table { border-collapse: collapse; width: 100%; margin-top: 12px; }
+    th, td { border-bottom: 1px solid #ddd; padding: 8px; text-align: left; }
+    th { background:#f3f3f3; }
+    button { padding: 8px 12px; }
+    input[type="text"] { padding: 8px; min-width: 260px; }
+    .muted { color:#666; }
+  </style>
+</head>
+<body>
+  <h1>MicroBlocks File Tool</h1>
+
+  <div class="row">
+    <button id="btnConnect">Connect</button>
+    <button id="btnDisconnect" disabled>Disconnect</button>
+    <span id="status" class="muted">Not connected</span>
+  </div>
+
+  <div id="dropZone">Drop a file here to upload to the board</div>
+
+  <div class="row">
+    <input type="file" id="fileInput" />
+    <input type="text" id="remoteName" placeholder="Remote filename (optional)" />
+    <button id="btnUpload" disabled>Upload</button>
+    <button id="btnRefresh" disabled>List files</button>
+  </div>
+
+  <table>
+    <thead>
+      <tr><th>Filename</th><th>Size (bytes)</th><th>Actions</th></tr>
+    </thead>
+    <tbody id="filesTbody">
+      <tr><td colspan="3" class="muted">No data</td></tr>
+    </tbody>
+  </table>
+
+  <h3>Log</h3>
+  <div id="log"></div>
+
+<script>
+/**
+ * MicroBlocks serial protocol + file ops (200-205)
+ * Spec: SERIAL_PROTOCOL.md (MicroBlocks Serial Protocol version 2.09)
+ *
+ * Long messages sent TO the board must end with 0xFE terminator and length includes it.
+ */
+
+class MicroBlocksSerial {
+  static OPC = {
+    DELETE_FILE: 200,
+    LIST_FILES: 201,
+    FILE_INFO: 202,
+    START_READ: 203,
+    START_WRITE: 204,
+    FILE_CHUNK: 205,
+  };
+
+  constructor({ log = console.log } = {}) {
+    this.log = log;
+    this.port = null;
+    this.reader = null;
+    this.writer = null;
+
+    this.rx = new Uint8Array(0);
+
+    this.textEnc = new TextEncoder();
+    this.textDec = new TextDecoder("utf-8", { fatal: false });
+
+    // Collectors:
+    this._listCollector = null;           // { files:[], resolve, reject, idleTimer, timeoutTimer }
+    this._readTransfers = new Map();      // transferId -> { chunks:Map, done:boolean, resolve, reject, timeoutTimer, lastOffsetEnd }
+  }
+
+  async connect() {
+    if (!("serial" in navigator)) {
+      throw new Error("Web Serial not available. Use Chrome/Edge and a secure context (https or localhost).");
+    }
+    this.port = await navigator.serial.requestPort();
+    await this.port.open({ baudRate: 115200 }); // protocol expects 115200 :contentReference[oaicite:2]{index=2}
+
+    this.writer = this.port.writable.getWriter();
+    this.reader = this.port.readable.getReader();
+
+    this._readLoop().catch(err => {
+      this.log("[readLoop error] " + (err?.message || String(err)));
+    });
+
+    this.log("Connected.");
+  }
+
+  async disconnect() {
+    try { if (this.reader) await this.reader.cancel(); } catch {}
+    try { if (this.writer) this.writer.releaseLock(); } catch {}
+    try { if (this.reader) this.reader.releaseLock(); } catch {}
+    try { if (this.port) await this.port.close(); } catch {}
+
+    this.port = null;
+    this.reader = null;
+    this.writer = null;
+    this.rx = new Uint8Array(0);
+
+    this.log("Disconnected.");
+  }
+
+  // ---------- Low-level framing ----------
+
+  async sendShort(opcode, id = 0) {
+    this._requireConnected();
+    const msg = new Uint8Array([0xFA, opcode & 0xFF, id & 0xFF]);
+    await this.writer.write(msg);
+  }
+
+  async sendLongToBoard(opcode, id, bodyBytes) {
+    // Long message format: [0xFB, op, id, lenLSB, lenMSB, ...body..., 0xFE]
+    // IMPORTANT: len includes the 0xFE terminator byte. :contentReference[oaicite:3]{index=3}
+    this._requireConnected();
+
+    if (!(bodyBytes instanceof Uint8Array)) bodyBytes = new Uint8Array(bodyBytes);
+
+    const terminator = 0xFE;
+    const dataLen = bodyBytes.length + 1; // include terminator
+    const lenLSB = dataLen & 0xFF;
+    const lenMSB = (dataLen >> 8) & 0xFF;
+
+    const out = new Uint8Array(5 + dataLen);
+    out[0] = 0xFB;
+    out[1] = opcode & 0xFF;
+    out[2] = id & 0xFF;
+    out[3] = lenLSB;
+    out[4] = lenMSB;
+    out.set(bodyBytes, 5);
+    out[5 + bodyBytes.length] = terminator;
+
+    await this.writer.write(out);
+  }
+
+  _requireConnected() {
+    if (!this.port || !this.writer || !this.reader) throw new Error("Not connected.");
+  }
+
+  _appendRx(chunk) {
+    const merged = new Uint8Array(this.rx.length + chunk.length);
+    merged.set(this.rx, 0);
+    merged.set(chunk, this.rx.length);
+    this.rx = merged;
+  }
+
+  _parseOneMessage() {
+    // Returns { opcode, id, body:Uint8Array } or null if incomplete.
+    // Incoming messages FROM board:
+    // - short: [0xFA, op, id]
+    // - long:  [0xFB, op, id, lenLSB, lenMSB, ...body...] (no terminator) :contentReference[oaicite:4]{index=4}
+    //
+    // Resync: find next 0xFA or 0xFB; accept opcodes in 1..0x1F OR 200..205
+    const isValidOpcode = (op) => ((op >= 1 && op <= 0x1F) || (op >= 200 && op <= 205));
+
+    let start = -1;
+    for (let i = 0; i < this.rx.length; i++) {
+      const b = this.rx[i];
+      if (b === 0xFA || b === 0xFB) {
+        if (i + 1 < this.rx.length) {
+          const op = this.rx[i + 1];
+          if (!isValidOpcode(op)) continue;
+        }
+        start = i;
+        break;
+      }
+    }
+    if (start === -1) {
+      // no start found, drop buffer
+      this.rx = new Uint8Array(0);
+      return null;
+    }
+    if (start > 0) {
+      this.rx = this.rx.slice(start);
+    }
+    if (this.rx[0] === 0xFA) {
+      if (this.rx.length < 3) return null;
+      const opcode = this.rx[1];
+      const id = this.rx[2];
+      const body = new Uint8Array(0);
+      this.rx = this.rx.slice(3);
+      return { opcode, id, body };
+    }
+    if (this.rx[0] === 0xFB) {
+      if (this.rx.length < 5) return null;
+      const opcode = this.rx[1];
+      const id = this.rx[2];
+      const len = this.rx[3] | (this.rx[4] << 8);
+      const total = 5 + len;
+      if (this.rx.length < total) return null;
+      const body = this.rx.slice(5, total);
+      this.rx = this.rx.slice(total);
+      return { opcode, id, body };
+    }
+    // Shouldn't happen, but resync
+    this.rx = this.rx.slice(1);
+    return null;
+  }
+
+  async _readLoop() {
+    while (this.port && this.reader) {
+      const { value, done } = await this.reader.read();
+      if (done) break;
+      if (!(value instanceof Uint8Array)) continue;
+
+      this._appendRx(value);
+
+      while (true) {
+        const msg = this._parseOneMessage();
+        if (!msg) break;
+        this._handleMessage(msg);
+      }
+    }
+  }
+
+  // ---------- File protocol helpers ----------
+
+  _u32le(n) {
+    // unsigned 32-bit, little-endian
+    const x = n >>> 0;
+    return new Uint8Array([
+      x & 0xFF,
+      (x >>> 8) & 0xFF,
+      (x >>> 16) & 0xFF,
+      (x >>> 24) & 0xFF,
+    ]);
+  }
+
+  _readU32le(bytes, offset) {
+    return (
+      (bytes[offset] |
+      (bytes[offset + 1] << 8) |
+      (bytes[offset + 2] << 16) |
+      (bytes[offset + 3] << 24)) >>> 0
+    );
+  }
+
+  _randomTransferId() {
+    // 32-bit int; spec says randomly chosen transfer ID :contentReference[oaicite:5]{index=5}
+    // Avoid 0 for debugging clarity.
+    const r = (Math.random() * 0xFFFFFFFF) >>> 0;
+    return (r === 0) ? 1 : r;
+  }
+
+  async listFiles({ idleMs = 250, timeoutMs = 20000 } = {}) {
+    this._requireConnected();
+
+    if (this._listCollector) throw new Error("A listFiles() is already in progress.");
+
+    const files = [];
+    let idleTimer = null;
+    let timeoutTimer = null;
+
+    const done = (resolve, reject, err) => {
+      clearTimeout(idleTimer);
+      clearTimeout(timeoutTimer);
+      this._listCollector = null;
+      if (err) reject(err);
+      else resolve(files);
+    };
+
+    const p = new Promise((resolve, reject) => {
+      this._listCollector = {
+        files,
+        onFileInfo: (info) => {
+          files.push(info);
+          clearTimeout(idleTimer);
+          idleTimer = setTimeout(() => done(resolve, reject, null), idleMs);
+        },
+        finish: () => done(resolve, reject, null),
+        fail: (e) => done(resolve, reject, e),
+      };
+
+      timeoutTimer = setTimeout(() => done(resolve, reject, new Error("listFiles timed out")), timeoutMs);
+      // Start the request:
+      // OpCode 201 "List Files" is a short message (IDE->Board). :contentReference[oaicite:6]{index=6}
+      this.sendShort(MicroBlocksSerial.OPC.LIST_FILES, 0).catch(reject);
+    });
+
+    return p;
+  }
+
+  async deleteFile(filename) {
+    const nameBytes = this.textEnc.encode(filename);
+    // OpCode 200 Delete File: long message, body is file name. :contentReference[oaicite:7]{index=7}
+    await this.sendLongToBoard(MicroBlocksSerial.OPC.DELETE_FILE, 0, nameBytes);
+  }
+
+  async uploadFile(filename, fileBytes, {
+    chunkSize = 512,
+    timeoutMs = 8000,
+    progress = () => {},
+  } = {}) {
+    this._requireConnected();
+
+    if (!(fileBytes instanceof Uint8Array)) fileBytes = new Uint8Array(fileBytes);
+
+    const transferId = this._randomTransferId();
+
+    // OpCode 204 Start Writing: body = transferId(4) + filename :contentReference[oaicite:8]{index=8}
+    {
+      const nameBytes = this.textEnc.encode(filename);
+      const body = new Uint8Array(4 + nameBytes.length);
+      body.set(this._u32le(transferId), 0);
+      body.set(nameBytes, 4);
+      await this.sendLongToBoard(MicroBlocksSerial.OPC.START_WRITE, 0, body);
+    }
+
+    // Send File Chunk messages (205) with increasing offsets. Final chunk: no data bytes. :contentReference[oaicite:9]{index=9}
+    let offset = 0;
+    const total = fileBytes.length;
+
+    while (offset < total) {
+      const end = Math.min(offset + chunkSize, total);
+      const data = fileBytes.slice(offset, end);
+
+      const body = new Uint8Array(8 + data.length);
+      body.set(this._u32le(transferId), 0);
+      body.set(this._u32le(offset), 4);
+      body.set(data, 8);
+
+      await this.sendLongToBoard(MicroBlocksSerial.OPC.FILE_CHUNK, 0, body);
+
+      offset = end;
+      progress({ sent: offset, total });
+
+      // Light throttling to reduce risk of overruns on some USB-serial stacks:
+      if ((offset / chunkSize) % 8 === 0) {
+        await new Promise(r => setTimeout(r, 1));
+      }
+    }
+
+    // Final chunk (no data) signals end-of-file. Offset is file size.
+    {
+      const body = new Uint8Array(8);
+      body.set(this._u32le(transferId), 0);
+      body.set(this._u32le(total), 4);
+      await this.sendLongToBoard(MicroBlocksSerial.OPC.FILE_CHUNK, 0, body);
+    }
+
+    // There is no explicit ACK described in the protocol spec for writes.
+    // Best-effort verification: caller can listFiles() afterward and check size.
+    return { transferId };
+  }
+
+  async downloadFile(filename, { timeoutMs = 8000, progress = () => {} } = {}) {
+    this._requireConnected();
+
+    const transferId = this._randomTransferId();
+
+    if (this._readTransfers.has(transferId)) throw new Error("Transfer ID collision (very unlikely). Retry.");
+
+    const p = new Promise(async (resolve, reject) => {
+      const chunks = new Map(); // offset -> Uint8Array(data)
+      let lastOffsetEnd = null;
+
+      const timeoutTimer = setTimeout(() => {
+        this._readTransfers.delete(transferId);
+        reject(new Error("downloadFile timed out"));
+      }, timeoutMs);
+
+      this._readTransfers.set(transferId, {
+        chunks,
+        onChunk: (offset, data) => {
+          if (data.length === 0) {
+            lastOffsetEnd = offset >>> 0; // final chunk: offset likely equals file size :contentReference[oaicite:10]{index=10}
+          } else {
+            chunks.set(offset >>> 0, data);
+            progress({ received: [...chunks.values()].reduce((a, b) => a + b.length, 0) });
+          }
+          if (lastOffsetEnd !== null) {
+            clearTimeout(timeoutTimer);
+            this._readTransfers.delete(transferId);
+
+            // Assemble:
+            const offsets = [...chunks.keys()].sort((a, b) => a - b);
+            const totalSize = lastOffsetEnd;
+            const out = new Uint8Array(totalSize);
+
+            for (const off of offsets) {
+              const dataBytes = chunks.get(off);
+              out.set(dataBytes, off);
+            }
+            resolve({ transferId, bytes: out });
+          }
+        },
+        fail: (e) => {
+          clearTimeout(timeoutTimer);
+          this._readTransfers.delete(transferId);
+          reject(e);
+        }
+      });
+
+      // OpCode 203 Start Reading: body = transferId(4) + filename :contentReference[oaicite:11]{index=11}
+      const nameBytes = this.textEnc.encode(filename);
+      const body = new Uint8Array(4 + nameBytes.length);
+      body.set(this._u32le(transferId), 0);
+      body.set(nameBytes, 4);
+
+      try {
+        await this.sendLongToBoard(MicroBlocksSerial.OPC.START_READ, 0, body);
+      } catch (e) {
+        clearTimeout(timeoutTimer);
+        this._readTransfers.delete(transferId);
+        reject(e);
+      }
+    });
+
+    return p;
+  }
+
+  _handleMessage({ opcode, id, body }) {
+    // File Info (202): body = fileSize(4 bytes LE) + filename :contentReference[oaicite:12]{index=12}
+if (opcode === MicroBlocksSerial.OPC.FILE_INFO) {
+  if (body.length >= 8 && this._listCollector) {
+    const fileIndex = this._readU32le(body, 0);     // often 1..N
+    const size = this._readU32le(body, 4);          // real byte size
+    let name = this.textDec.decode(body.slice(8));  // real filename starts here
+
+    // If firmware NUL-terminates names, trim at first NUL:
+    name = name.replace(/\u0000.*$/, "");
+
+    this._listCollector.onFileInfo({ name, size, fileIndex });
+  }
+  return;
+}
+    // File Chunk (205): body = transferId(4) + offset(4) + data :contentReference[oaicite:13]{index=13}
+    if (opcode === MicroBlocksSerial.OPC.FILE_CHUNK) {
+      if (body.length >= 8) {
+        const transferId = this._readU32le(body, 0);
+        const offset = this._readU32le(body, 4);
+        const data = body.slice(8);
+        const t = this._readTransfers.get(transferId);
+        if (t) t.onChunk(offset, data);
+      }
+      return;
+    }
+
+    // You can log or ignore other opcodes
+    // this.log(`RX opcode=${opcode} id=${id} bodyLen=${body.length}`);
+  }
+}
+
+// ---------------- UI wiring ----------------
+
+const $ = (sel) => document.querySelector(sel);
+const logEl = $("#log");
+function log(s) {
+  logEl.textContent += s + "\n";
+  logEl.scrollTop = logEl.scrollHeight;
+}
+
+const mb = new MicroBlocksSerial({ log });
+
+function setConnectedUI(connected) {
+  $("#btnConnect").disabled = connected;
+  $("#btnDisconnect").disabled = !connected;
+  $("#btnUpload").disabled = !connected;
+  $("#btnRefresh").disabled = !connected;
+  $("#status").textContent = connected ? "Connected" : "Not connected";
+}
+
+async function refreshFileList() {
+  const tbody = $("#filesTbody");
+  tbody.innerHTML = `<tr><td colspan="3" class="muted">Loading…</td></tr>`;
+  try {
+    const files = await mb.listFiles();
+    if (!files.length) {
+      tbody.innerHTML = `<tr><td colspan="3" class="muted">No files reported (or board doesn’t support file ops).</td></tr>`;
+      return;
+    }
+    tbody.innerHTML = "";
+    for (const f of files) {
+      const tr = document.createElement("tr");
+      const nameTd = document.createElement("td");
+      const sizeTd = document.createElement("td");
+      const actTd = document.createElement("td");
+
+      nameTd.textContent = f.name;
+      sizeTd.textContent = String(f.size);
+
+      const btnDl = document.createElement("button");
+      btnDl.textContent = "Download";
+      btnDl.onclick = async () => {
+        log(`Downloading ${f.name}…`);
+        const { bytes } = await mb.downloadFile(f.name, {
+          progress: (p) => { /* optional */ }
+        });
+        const blob = new Blob([bytes], { type: "application/octet-stream" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = f.name;
+        a.click();
+        URL.revokeObjectURL(url);
+        log(`Downloaded ${f.name} (${bytes.length} bytes).`);
+      };
+
+      const btnDel = document.createElement("button");
+      btnDel.textContent = "Delete";
+      btnDel.style.marginLeft = "8px";
+      btnDel.onclick = async () => {
+        if (!confirm(`Delete ${f.name}?`)) return;
+        log(`Deleting ${f.name}…`);
+        await mb.deleteFile(f.name);
+        await refreshFileList();
+        log(`Deleted ${f.name}.`);
+      };
+
+      actTd.appendChild(btnDl);
+      actTd.appendChild(btnDel);
+
+      tr.appendChild(nameTd);
+      tr.appendChild(sizeTd);
+      tr.appendChild(actTd);
+      tbody.appendChild(tr);
+    }
+  } catch (e) {
+    tbody.innerHTML = `<tr><td colspan="3" class="muted">Error: ${e.message}</td></tr>`;
+    log("listFiles error: " + e.message);
+  }
+}
+
+async function uploadSelectedFile(file) {
+  if (!file) return;
+  const remote = $("#remoteName").value.trim() || file.name;
+
+  log(`Reading ${file.name}…`);
+  const buf = new Uint8Array(await file.arrayBuffer());
+
+  log(`Uploading as "${remote}" (${buf.length} bytes)…`);
+  await mb.uploadFile(remote, buf, {
+    chunkSize: 512,
+    progress: ({ sent, total }) => {
+      $("#status").textContent = `Connected — uploading ${Math.round((sent/total)*100)}%`;
+    }
+  });
+
+  $("#status").textContent = "Connected";
+  log(`Upload done. (No explicit ACK; refreshing file list…)`);
+  await refreshFileList();
+}
+
+$("#btnConnect").onclick = async () => {
+  try {
+    await mb.connect();
+    setConnectedUI(true);
+    await refreshFileList();
+  } catch (e) {
+    log("Connect error: " + e.message);
+    setConnectedUI(false);
+  }
+};
+
+$("#btnDisconnect").onclick = async () => {
+  await mb.disconnect();
+  setConnectedUI(false);
+};
+
+$("#btnRefresh").onclick = async () => {
+  await refreshFileList();
+};
+
+$("#btnUpload").onclick = async () => {
+  const f = $("#fileInput").files?.[0];
+  try {
+    await uploadSelectedFile(f);
+  } catch (e) {
+    log("Upload error: " + e.message);
+  }
+};
+
+// Drag & drop
+const dz = $("#dropZone");
+dz.addEventListener("dragover", (e) => { e.preventDefault(); dz.classList.add("dragover"); });
+dz.addEventListener("dragleave", () => dz.classList.remove("dragover"));
+dz.addEventListener("drop", async (e) => {
+  e.preventDefault();
+  dz.classList.remove("dragover");
+  const f = e.dataTransfer.files?.[0];
+  $("#fileInput").files = e.dataTransfer.files;
+  try {
+    await uploadSelectedFile(f);
+  } catch (err) {
+    log("Drop upload error: " + err.message);
+  }
+});
+
+setConnectedUI(false);
+log("Ready. Click Connect, then drop a file to upload.");
+</script>
+</body>
+</html>
