@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>MicroBlocks File Tool (Web Serial) by Ste7an</title>
+  <title>MicroBlocks FileManeger (Web Serial) by Ste7an</title>
 <style>
 :root {
   --bg: #0b0d12;
@@ -340,12 +340,10 @@ input[type="file"] {
 
 .hidden { display: none !important; }
 .center { text-align: center; }
-
-
 </style>
 </head>
 <body>
-  <h1>MicroBlocks File Tool by Ste7an</h1>
+  <h1>MicroBlocks FileManager by Ste7an</h1>
 
   <div class="row">
     <button id="btnConnect">Connect</button>
@@ -377,13 +375,12 @@ input[type="file"] {
 <script>
 /**
  * MicroBlocks serial protocol + file ops (200-205)
- * Spec: SERIAL_PROTOCOL.md (MicroBlocks Serial Protocol version 2.09)
- *
  * Long messages sent TO the board must end with 0xFE terminator and length includes it.
  */
 
 class MicroBlocksSerial {
   static OPC = {
+    OP_PING: 26,
     DELETE_FILE: 200,
     LIST_FILES: 201,
     FILE_INFO: 202,
@@ -399,13 +396,17 @@ class MicroBlocksSerial {
     this.writer = null;
 
     this.rx = new Uint8Array(0);
+    this._lastRxActivity = 0;
 
     this.textEnc = new TextEncoder();
     this.textDec = new TextDecoder("utf-8", { fatal: false });
 
     // Collectors:
-    this._listCollector = null;           // { files:[], resolve, reject, idleTimer, timeoutTimer }
-    this._readTransfers = new Map();      // transferId -> { chunks:Map, done:boolean, resolve, reject, timeoutTimer, lastOffsetEnd }
+    this._listCollector = null;
+    this._readTransfers = new Map();
+
+    // ✅ ADDED: ping waiters (so we can implement IDE-style send→ping→wait)
+    this._pingWaiters = []; // array of {resolve, reject, timer}
   }
 
   async connect() {
@@ -413,7 +414,7 @@ class MicroBlocksSerial {
       throw new Error("Web Serial not available. Use Chrome/Edge and a secure context (https or localhost).");
     }
     this.port = await navigator.serial.requestPort();
-    await this.port.open({ baudRate: 115200 }); // protocol expects 115200 :contentReference[oaicite:2]{index=2}
+    await this.port.open({ baudRate: 115200 });
 
     this.writer = this.port.writable.getWriter();
     this.reader = this.port.readable.getReader();
@@ -436,6 +437,13 @@ class MicroBlocksSerial {
     this.writer = null;
     this.rx = new Uint8Array(0);
 
+    // ✅ ADDED: reject any pending ping waiters on disconnect
+    for (const w of this._pingWaiters) {
+      try { clearTimeout(w.timer); } catch {}
+      try { w.reject(new Error("Disconnected")); } catch {}
+    }
+    this._pingWaiters = [];
+
     this.log("Disconnected.");
   }
 
@@ -448,14 +456,13 @@ class MicroBlocksSerial {
   }
 
   async sendLongToBoard(opcode, id, bodyBytes) {
-    // Long message format: [0xFB, op, id, lenLSB, lenMSB, ...body..., 0xFE]
-    // IMPORTANT: len includes the 0xFE terminator byte. :contentReference[oaicite:3]{index=3}
     this._requireConnected();
 
-    if (!(bodyBytes instanceof Uint8Array)) bodyBytes = new Uint8Array(bodyBytes);
+    if (!(bodyBytes instanceof Uint8Array))
+      bodyBytes = new Uint8Array(bodyBytes);
 
     const terminator = 0xFE;
-    const dataLen = bodyBytes.length + 1; // include terminator
+    const dataLen = bodyBytes.length + 1;
     const lenLSB = dataLen & 0xFF;
     const lenMSB = (dataLen >> 8) & 0xFF;
 
@@ -468,6 +475,7 @@ class MicroBlocksSerial {
     out.set(bodyBytes, 5);
     out[5 + bodyBytes.length] = terminator;
 
+    await this.writer.ready;
     await this.writer.write(out);
   }
 
@@ -483,12 +491,6 @@ class MicroBlocksSerial {
   }
 
   _parseOneMessage() {
-    // Returns { opcode, id, body:Uint8Array } or null if incomplete.
-    // Incoming messages FROM board:
-    // - short: [0xFA, op, id]
-    // - long:  [0xFB, op, id, lenLSB, lenMSB, ...body...] (no terminator) :contentReference[oaicite:4]{index=4}
-    //
-    // Resync: find next 0xFA or 0xFB; accept opcodes in 1..0x1F OR 200..205
     const isValidOpcode = (op) => ((op >= 1 && op <= 0x1F) || (op >= 200 && op <= 205));
 
     let start = -1;
@@ -504,21 +506,30 @@ class MicroBlocksSerial {
       }
     }
     if (start === -1) {
-      // no start found, drop buffer
       this.rx = new Uint8Array(0);
       return null;
     }
     if (start > 0) {
       this.rx = this.rx.slice(start);
     }
+
+    // Short message: [0xFA, opcode, id]
     if (this.rx[0] === 0xFA) {
       if (this.rx.length < 3) return null;
+
       const opcode = this.rx[1];
-      const id = this.rx[2];
-      const body = new Uint8Array(0);
       this.rx = this.rx.slice(3);
-      return { opcode, id, body };
+
+      if (opcode === MicroBlocksSerial.OPC.OP_PING) {
+        // ✅ CHANGED: ping is handled here and used for sync
+        this.handlePing();
+        return null;
+      }
+
+      return { opcode, id: 0, body: new Uint8Array(0) };
     }
+
+    // Long message: [0xFB, opcode, id, lenLSB, lenMSB, ...body...] (no terminator from board)
     if (this.rx[0] === 0xFB) {
       if (this.rx.length < 5) return null;
       const opcode = this.rx[1];
@@ -530,7 +541,7 @@ class MicroBlocksSerial {
       this.rx = this.rx.slice(total);
       return { opcode, id, body };
     }
-    // Shouldn't happen, but resync
+
     this.rx = this.rx.slice(1);
     return null;
   }
@@ -554,7 +565,6 @@ class MicroBlocksSerial {
   // ---------- File protocol helpers ----------
 
   _u32le(n) {
-    // unsigned 32-bit, little-endian
     const x = n >>> 0;
     return new Uint8Array([
       x & 0xFF,
@@ -574,8 +584,6 @@ class MicroBlocksSerial {
   }
 
   _randomTransferId() {
-    // 32-bit int; spec says randomly chosen transfer ID :contentReference[oaicite:5]{index=5}
-    // Avoid 0 for debugging clarity.
     const r = (Math.random() * 0xFFFFFFFF) >>> 0;
     return (r === 0) ? 1 : r;
   }
@@ -610,8 +618,6 @@ class MicroBlocksSerial {
       };
 
       timeoutTimer = setTimeout(() => done(resolve, reject, new Error("listFiles timed out")), timeoutMs);
-      // Start the request:
-      // OpCode 201 "List Files" is a short message (IDE->Board). :contentReference[oaicite:6]{index=6}
       this.sendShort(MicroBlocksSerial.OPC.LIST_FILES, 0).catch(reject);
     });
 
@@ -620,13 +626,47 @@ class MicroBlocksSerial {
 
   async deleteFile(filename) {
     const nameBytes = this.textEnc.encode(filename);
-    // OpCode 200 Delete File: long message, body is file name. :contentReference[oaicite:7]{index=7}
     await this.sendLongToBoard(MicroBlocksSerial.OPC.DELETE_FILE, 0, nameBytes);
   }
 
+  // ✅ ADDED: waitForPing (you said you don't have it)
+  waitForPing(timeoutMs = 5000) {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        // remove waiter if still present
+        const idx = this._pingWaiters.findIndex(w => w.resolve === resolve);
+        if (idx >= 0) this._pingWaiters.splice(idx, 1);
+        reject(new Error("Ping timeout"));
+      }, timeoutMs);
+
+      this._pingWaiters.push({ resolve, reject, timer });
+    });
+  }
+
+  // ✅ CHANGED: handlePing now resolves ping waiters
+  handlePing() {
+    this._lastRxActivity = Date.now();
+
+    // resolve ALL pending ping waiters (safe)
+    const waiters = this._pingWaiters.splice(0, this._pingWaiters.length);
+    for (const w of waiters) {
+      try { clearTimeout(w.timer); } catch {}
+      try { w.resolve(); } catch {}
+    }
+  }
+
+  // ✅ ADDED: IDE-style sync send (send msg → ping → wait ping reply)
+  async sendLongSyncToBoard(opcode, id, bodyBytes, pingTimeoutMs = 8000) {
+    await this.sendLongToBoard(opcode, id, bodyBytes);
+    // ping after sending to ensure VM has consumed prior bytes
+    await this.sendShort(MicroBlocksSerial.OPC.OP_PING, 0);
+    await this.waitForPing(pingTimeoutMs);
+  }
+
   async uploadFile(filename, fileBytes, {
-    chunkSize = 512,
-    timeoutMs = 8000,
+    // ✅ CHANGED: safer default chunk size (reliable across boards + hosted)
+    chunkSize = 256,
+    timeoutMs = 60000,
     progress = () => {},
   } = {}) {
     this._requireConnected();
@@ -635,20 +675,25 @@ class MicroBlocksSerial {
 
     const transferId = this._randomTransferId();
 
-    // OpCode 204 Start Writing: body = transferId(4) + filename :contentReference[oaicite:8]{index=8}
+    // START_WRITE (SYNC)
     {
       const nameBytes = this.textEnc.encode(filename);
       const body = new Uint8Array(4 + nameBytes.length);
       body.set(this._u32le(transferId), 0);
       body.set(nameBytes, 4);
-      await this.sendLongToBoard(MicroBlocksSerial.OPC.START_WRITE, 0, body);
+
+      // ✅ CHANGED: sync send to avoid VM getting ahead/behind
+      await this.sendLongSyncToBoard(MicroBlocksSerial.OPC.START_WRITE, 0, body, 8000);
     }
 
-    // Send File Chunk messages (205) with increasing offsets. Final chunk: no data bytes. :contentReference[oaicite:9]{index=9}
     let offset = 0;
     const total = fileBytes.length;
+    const startT = Date.now();
+    let chunksSent = 0;
 
     while (offset < total) {
+      if (Date.now() - startT > timeoutMs) throw new Error("Upload timed out");
+
       const end = Math.min(offset + chunkSize, total);
       const data = fileBytes.slice(offset, end);
 
@@ -657,27 +702,29 @@ class MicroBlocksSerial {
       body.set(this._u32le(offset), 4);
       body.set(data, 8);
 
-      await this.sendLongToBoard(MicroBlocksSerial.OPC.FILE_CHUNK, 0, body);
+      // ✅ CHANGED: FILE_CHUNK sync send (IDE-equivalent handshake)
+      await this.sendLongSyncToBoard(MicroBlocksSerial.OPC.FILE_CHUNK, 0, body, 12000);
 
       offset = end;
+      chunksSent++;
       progress({ sent: offset, total });
 
-      // Light throttling to reduce risk of overruns on some USB-serial stacks:
-      if ((offset / chunkSize) % 8 === 0) {
-        await new Promise(r => setTimeout(r, 1));
+      // extra safety for flash-heavy boards
+      if (chunksSent % 8 === 0) {
+        await new Promise(r => setTimeout(r, 20));
       }
     }
 
-    // Final chunk (no data) signals end-of-file. Offset is file size.
+    // FINAL EMPTY CHUNK (SYNC) — ensures temp file is finalized/renamed
     {
-      const body = new Uint8Array(8);
-      body.set(this._u32le(transferId), 0);
-      body.set(this._u32le(total), 4);
-      await this.sendLongToBoard(MicroBlocksSerial.OPC.FILE_CHUNK, 0, body);
+      const finBody = new Uint8Array(8);
+      finBody.set(this._u32le(transferId), 0);
+      finBody.set(this._u32le(total), 4);
+
+      // ✅ CHANGED: sync final chunk is crucial to avoid _TMP_incoming_TMP_
+      await this.sendLongSyncToBoard(MicroBlocksSerial.OPC.FILE_CHUNK, 0, finBody, 12000);
     }
 
-    // There is no explicit ACK described in the protocol spec for writes.
-    // Best-effort verification: caller can listFiles() afterward and check size.
     return { transferId };
   }
 
@@ -689,7 +736,7 @@ class MicroBlocksSerial {
     if (this._readTransfers.has(transferId)) throw new Error("Transfer ID collision (very unlikely). Retry.");
 
     const p = new Promise(async (resolve, reject) => {
-      const chunks = new Map(); // offset -> Uint8Array(data)
+      const chunks = new Map();
       let lastOffsetEnd = null;
 
       const timeoutTimer = setTimeout(() => {
@@ -701,7 +748,7 @@ class MicroBlocksSerial {
         chunks,
         onChunk: (offset, data) => {
           if (data.length === 0) {
-            lastOffsetEnd = offset >>> 0; // final chunk: offset likely equals file size :contentReference[oaicite:10]{index=10}
+            lastOffsetEnd = offset >>> 0;
           } else {
             chunks.set(offset >>> 0, data);
             progress({ received: [...chunks.values()].reduce((a, b) => a + b.length, 0) });
@@ -710,7 +757,6 @@ class MicroBlocksSerial {
             clearTimeout(timeoutTimer);
             this._readTransfers.delete(transferId);
 
-            // Assemble:
             const offsets = [...chunks.keys()].sort((a, b) => a - b);
             const totalSize = lastOffsetEnd;
             const out = new Uint8Array(totalSize);
@@ -729,7 +775,6 @@ class MicroBlocksSerial {
         }
       });
 
-      // OpCode 203 Start Reading: body = transferId(4) + filename :contentReference[oaicite:11]{index=11}
       const nameBytes = this.textEnc.encode(filename);
       const body = new Uint8Array(4 + nameBytes.length);
       body.set(this._u32le(transferId), 0);
@@ -748,21 +793,21 @@ class MicroBlocksSerial {
   }
 
   _handleMessage({ opcode, id, body }) {
-    // File Info (202): body = fileSize(4 bytes LE) + filename :contentReference[oaicite:12]{index=12}
-if (opcode === MicroBlocksSerial.OPC.FILE_INFO) {
-  if (body.length >= 8 && this._listCollector) {
-    const fileIndex = this._readU32le(body, 0);     // often 1..N
-    const size = this._readU32le(body, 4);          // real byte size
-    let name = this.textDec.decode(body.slice(8));  // real filename starts here
+    this._lastRxActivity = Date.now();
 
-    // If firmware NUL-terminates names, trim at first NUL:
-    name = name.replace(/\u0000.*$/, "");
+    // File Info (202): body = fileIndex(4) + fileSize(4) + filename
+    if (opcode === MicroBlocksSerial.OPC.FILE_INFO) {
+      if (body.length >= 8 && this._listCollector) {
+        const fileIndex = this._readU32le(body, 0);
+        const size = this._readU32le(body, 4);
+        let name = this.textDec.decode(body.slice(8));
+        name = name.replace(/\u0000.*$/, "");
+        this._listCollector.onFileInfo({ name, size, fileIndex });
+      }
+      return;
+    }
 
-    this._listCollector.onFileInfo({ name, size, fileIndex });
-  }
-  return;
-}
-    // File Chunk (205): body = transferId(4) + offset(4) + data :contentReference[oaicite:13]{index=13}
+    // File Chunk (205): body = transferId(4) + offset(4) + data
     if (opcode === MicroBlocksSerial.OPC.FILE_CHUNK) {
       if (body.length >= 8) {
         const transferId = this._readU32le(body, 0);
@@ -773,9 +818,6 @@ if (opcode === MicroBlocksSerial.OPC.FILE_INFO) {
       }
       return;
     }
-
-    // You can log or ignore other opcodes
-    // this.log(`RX opcode=${opcode} id=${id} bodyLen=${body.length}`);
   }
 }
 
@@ -821,9 +863,7 @@ async function refreshFileList() {
       btnDl.textContent = "Download";
       btnDl.onclick = async () => {
         log(`Downloading ${f.name}…`);
-        const { bytes } = await mb.downloadFile(f.name, {
-          progress: (p) => { /* optional */ }
-        });
+        const { bytes } = await mb.downloadFile(f.name, { progress: (p) => {} });
         const blob = new Blob([bytes], { type: "application/octet-stream" });
         const url = URL.createObjectURL(blob);
         const a = document.createElement("a");
@@ -868,7 +908,8 @@ async function uploadSelectedFile(file) {
 
   log(`Uploading as "${remote}" (${buf.length} bytes)…`);
   await mb.uploadFile(remote, buf, {
-    chunkSize: 512,
+    // ✅ CHANGED: do not override to a large chunk size; keep it safe/reliable
+    chunkSize: 256,
     progress: ({ sent, total }) => {
       $("#status").textContent = `Connected — uploading ${Math.round((sent/total)*100)}%`;
     }
